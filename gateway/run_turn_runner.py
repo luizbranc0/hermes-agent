@@ -174,9 +174,26 @@ from gateway.session_execution import GatewaySessionAgentMixin
 def _settle_api_runtime_lock(agent, result, captured):
     """A confirmed API model lock settles only on the runtime it named (main's
     ``_finish_turn_result``): the served runtime rides the usage, a mismatch fails the turn."""
-    from gateway.session_api_turn import api_runtime_locked
+    from gateway.session_api_turn import api_execution, api_runtime_locked
+    if not isinstance(result, dict):
+        return
     api = api_runtime_locked()
-    if api is None or not isinstance(result, dict):
+    if api is None:
+        current = api_execution.get()
+        if current and current.get('central_chat_receipt'):
+            # Only the main turn, at the same post-fallback boundary as direct /v1/runs.
+            # Telemetry must never turn a completed reply into a retry.
+            with suppress(Exception):
+                from gateway.platforms.api_server_runs import _served_runtime, terminal_run_status
+                if terminal_run_status(result)[0] != 'completed' or result.get('error'):
+                    return
+                pair = current['adapter']._sanitize_runtime_metadata(runtime=_served_runtime(agent))
+                model, provider = pair['model'], pair['provider']
+                if model and provider:
+                    captured['usage']['runtime'] = {'model': model, 'provider': provider}
+                    from agent.usage_pricing import resolve_billing_route
+                    if resolve_billing_route(model, provider).billing_mode == 'subscription_included':
+                        captured['usage']['billing_mode'] = 'subscription_included'
         return
     settings = api['settings']
     try:

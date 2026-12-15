@@ -178,6 +178,11 @@ def admit_api_steps(adapter, **kwargs):
         # This opaque namespace is persisted in the same row/transaction as
         # admission. It is never a bearer credential or execution input.
         payload['api_turn_v1']['run_owner_scope'] = run_owner_scope
+        # A per-admission marker survives owner changes without storing the header.
+        if kwargs.get('active_run_id') and re.fullmatch(
+                r'central_chat:[1-9][0-9]*:agent:[1-9][0-9]*(?::reset:[1-9][0-9]*)?',
+                kwargs.get('gateway_session_key') or ''):
+            payload['api_turn_v1']['relay_metadata'] = {'central_chat_receipt': True}
     # Refuse a foreign-surface target before committing any media for it (a refused
     # admission otherwise retains its image bytes under native-inputs/ forever).
     existing = store.sessions.get(sid)
@@ -533,9 +538,11 @@ def prepare_api_execution(authority, ref, payload):
     if data and isinstance(content, list):
         from gateway.session_api_media import restore_api_images
         content = restore_api_images(content, data.get('media') or [])
+    receipt = bool(data and data.get('run_owner_scope') and data.get('relay_metadata') == {'central_chat_receipt': True})
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
-            'relay_metadata': data.get('relay_metadata') if data else None,
+            **({'central_chat_receipt': True} if receipt else {}),
+            'relay_metadata': data.get('relay_metadata') if data and not receipt else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered')),
             'durable_approvals': bool(data and data.get('durable_approvals')),
             'live': authority.sessions[ref.session_id]}
