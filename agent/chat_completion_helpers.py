@@ -1477,7 +1477,23 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     """
     from agent.opencode_affinity import merge_session_affinity_headers
 
+    # A transient suffix leaves the persisted transcript, tool results and cache prefix intact.
+    deadline = getattr(agent, "_central_chat_deadline_ms", None)
+    codex = (getattr(agent, "api_mode", None) == "codex_responses"
+             and getattr(agent, "provider", None) == "openai-codex")
+    if type(deadline) is int:
+        seconds = max(0, (deadline - int(time.time() * 1000)) // 1000)
+        notice = (f"[Aviso automático da Central] Restam {seconds} s neste turno, já descontada a fila. "
+                  "Responda ao pedido original e ignore este aviso na resposta. "
+                  "Reserve tempo para responder. Se a próxima espera não couber, informe a pendência "
+                  "e os efeitos confirmados. Não repita ações sem consultar o recibo.")
+        if not codex:
+            api_messages = [*api_messages, {"role": "user", "content": notice}]
     kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
+    if type(deadline) is int and codex and isinstance(kwargs.get("input"), list):
+        # Responses supports a native developer item. Keep each tool/output pair contiguous.
+        kwargs["input"] = [*kwargs["input"], {"type": "message", "role": "developer",
+                           "content": [{"type": "input_text", "text": notice}]}]
     return merge_session_affinity_headers(
         kwargs,
         getattr(agent, "provider", None),

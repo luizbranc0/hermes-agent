@@ -228,6 +228,19 @@ def admit_api_steps(adapter, **kwargs):
     return admitted
 
 
+def _central_chat_settings(data):
+    """Keep the absolute deadline on the admission, never in reusable session defaults."""
+    settings = data['settings']
+    prompt = settings.get('ephemeral_system_prompt')
+    if (isinstance(prompt, str) and data.get('run_owner_scope')
+            and data.get('relay_metadata') == {'central_chat_receipt': True}):
+        header, _, rest = prompt.partition('\n')
+        match = re.fullmatch(r'\[\[central_chat_deadline_ms=([1-9][0-9]{12})\]\]', header)
+        if match:
+            return {**settings, 'ephemeral_system_prompt': rest or None}, int(match[1])
+    return settings, None
+
+
 def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs):
     from persistence.authority.admissions import ApiTargetClaim
     store = authority_persistence(authority)
@@ -243,7 +256,8 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
     # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
     # deleted session's tombstone still spends a client key), and the session's settings for its later
     # payload-less (internal) turns, committed with the admitted turn rather than by the drain (N50).
-    target = ApiTargetClaim(settings=payload['api_turn_v1']['settings'], client_key=bool(kwargs.get('request_id')))
+    defaults, _ = _central_chat_settings(payload['api_turn_v1'])
+    target = ApiTargetClaim(settings=defaults, client_key=bool(kwargs.get('request_id')))
     try:
         row, _created = yield lambda: store.admissions.admit(
             epoch=authority.epoch, principal_id='api', session_id=sid, request_id=request_id, payload=payload,
@@ -539,9 +553,13 @@ def prepare_api_execution(authority, ref, payload):
         from gateway.session_api_media import restore_api_images
         content = restore_api_images(content, data.get('media') or [])
     receipt = bool(data and data.get('run_owner_scope') and data.get('relay_metadata') == {'central_chat_receipt': True})
+    deadline = None
+    if receipt and settings.get('ephemeral_system_prompt'):
+        settings, deadline = _central_chat_settings(data)
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             **({'central_chat_receipt': True} if receipt else {}),
+            **({'central_chat_deadline_ms': deadline} if deadline else {}),
             'relay_metadata': data.get('relay_metadata') if data and not receipt else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered')),
             'durable_approvals': bool(data and data.get('durable_approvals')),

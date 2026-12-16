@@ -1306,9 +1306,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 if (not agent._silence_marker_needs_reply and not ctx.mute_notification_reply
                         and ctx.source.platform == Platform.LOCAL and _accepts_keyword(agent.run_conversation, "hold_silence_reply")):
                     kwargs["hold_silence_reply"] = True
+                deadline = api.get('central_chat_deadline_ms') if api else None
+                if deadline:
+                    agent._central_chat_deadline_ms = deadline
                 try:
                     result = agent.run_conversation(api_message, **kwargs)
                 finally:
+                    if deadline:
+                        agent._central_chat_deadline_ms = None
                     agent._silence_marker_needs_reply = False
             if captured is not None:
                 incoming = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
