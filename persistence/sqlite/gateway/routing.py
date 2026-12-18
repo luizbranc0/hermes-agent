@@ -23,7 +23,7 @@ from persistence.gateway.routing import (
 from .._backend import SQLiteStore, register_repository, translated
 from ..conversation._store.core import _session_row_dict
 from ..conversation._store.local import owned_lineage_ids
-from ..conversation._store.sessions import _own_profile_name
+from ..conversation._store.sessions import _own_profile_name, _reopen_session_conn
 from ..conversation.sessions import session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._routes import (
@@ -476,6 +476,23 @@ class SQLiteRoutingRepository:
     def _recovered(row: sqlite3.Row) -> RecoveredPeerSession:
         data = _session_row_dict(row)
         return RecoveredPeerSession(session=session_record(data), has_messages=bool(data["_has_messages"]))
+
+    def reopen_startup_orphans(self, routes: list[tuple[str, str, str]]) -> int:
+        """Reopen the exact-key prefix in a single short write. A different winner,
+        a reset boundary or an edited end reason hands the remaining routes back
+        to regular recovery in their original order. Never bind a tuple fallback here.
+        """
+        def recover(conn):
+            for i, (key, source, session_id) in enumerate(routes):
+                row = conn.execute(_PEER_BY_KEY_SQL, (key, source)).fetchone()
+                if row is None or row["id"] != session_id or row["end_reason"] != "startup_orphan_reap":
+                    return i
+                # Same close-marker, reset-child, queue and archive semantics as sessions.reopen.
+                _reopen_session_conn(conn, session_id)
+            return len(routes)
+
+        with translated():
+            return self._store.holder()._execute_write(recover)
 
     def latest_session_for_peer(
         self, *, source: str, user_id: str | None = None, session_key: str | None = None,

@@ -790,6 +790,62 @@ class SessionPersistenceMixin(SessionStoreHost):
             logger.warning("gateway.session: failed to load legacy sessions.json: %s", e, exc_info=True)
         return retired
 
+    def _startup_stale_rows(self, entries: dict[str, Any]):
+        """Yield ordinary recovery work, folding only exact orphan resumes into
+        bounded writes on the owning profile. Local receipts, scoped Slack, and
+        delegate parents need the full recovery path. Keep the original entries
+        (pins, model overrides, queued work), just as for a scalar same-id resume.
+        """
+        from gateway.session_lifecycle import is_delegate_child_row
+
+        pending = []
+        owner = None
+
+        def flush():
+            if not pending:
+                return
+            routes = [(key, row.source, entry.session_id) for key, entry, row in pending]
+            try:
+                n = owner.routing.reopen_startup_orphans(routes)
+            except Exception:
+                logger.debug("Batch reopen failed; checking each route", exc_info=True)
+                n = 0
+            if n:
+                logger.debug("Reopened %d matching startup orphan routes", n)
+            for key, entry, _ in pending[n:]:
+                # Re-read before fallback. A commit can have an unknown outcome,
+                # or another writer may have changed the route since the first read.
+                row = owner.sessions.get(entry.session_id)
+                if row is not None and row.end_reason is not None:
+                    yield key, entry, row
+            pending.clear()
+
+        for key, entry in list(entries.items()):
+            # Ask the store that owns the key, not the ambient handle, or a live
+            # secondary-profile session gets pruned on the root copy.
+            store = self._persistence_for_key(key)
+            if store is None:
+                continue
+            row = store.sessions.get(entry.session_id)
+            if row is None or row.end_reason is None:
+                continue
+            batchable = (
+                row.end_reason == "startup_orphan_reap"
+                and callable(getattr(type(store.routing), "reopen_startup_orphans", None))
+                and key and key == row.session_key == entry.session_key
+                and entry.origin is not None and entry.origin.platform is not None
+                and row.source == entry.origin.platform.value and row.source not in ("local", "slack")
+                and not is_delegate_child_row(row.as_session_row())
+            )
+            if pending and (not batchable or store is not owner or len(pending) >= 32):
+                yield from flush()
+            if batchable:
+                owner = store
+                pending.append((key, entry, row))
+            else:
+                yield key, entry, row
+        yield from flush()
+
     def _prune_stale_entries_dict(
         self, entries: dict[str, Any], held: dict[str, Any],
         *, defer_reopens: Optional[list[tuple[str, str]]] = None,
@@ -800,15 +856,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         stale_keys: list[str] = []
         recovered_keys = 0
         try:
-            for key, entry in list(entries.items()):
-                # Ask the store that owns the key, not the ambient handle, or a live
-                # secondary-profile session gets pruned on the root copy.
-                store = self._persistence_for_key(key)
-                if store is None:
-                    continue
-                row = store.sessions.get(entry.session_id)
-                if row is None or row.end_reason is None:
-                    continue
+            for key, entry, row in self._startup_stale_rows(entries):
                 verdict = self._stale_entry_verdict(key, entry, row, defer_reopens=defer_reopens)
                 if verdict == "prune":
                     stale_keys.append(key)
