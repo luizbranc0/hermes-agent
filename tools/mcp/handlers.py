@@ -1687,7 +1687,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             config = judged[name]
             cross_profile = _key_scope(key) != scope
             if (config is None or not mcp_server_enabled(config) or server is None
-                    or getattr(server, "session", None) is None
+                    or (cross_profile and getattr(server, "session", None) is None)
                     or not _same_server_route(server, config, cross_profile=cross_profile,
                                               resolved_identity=resolved_ids.get(name))):
                 stale.append(key)
