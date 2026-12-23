@@ -8,12 +8,16 @@ The classes are deliberately narrow:
 
 * model-unreachable: a transient network/DNS failure with zero completed API calls;
 * session-storage-busy: the turn failed closed on a locked session store before any
-  tool call or tool result in the current turn (#138160).
+  tool call or tool result in the current turn (#138160);
+* gateway-draining: the gateway refused the dial while an update or restart held it, so
+  nothing was submitted.
 
 Either way, re-running cannot double a tool side effect — unlike a generic failure
 retry (see PR #16512), which has to answer for one-shot dispatch accounting and mid-run
-side effects. Recurring jobs only: finite one-shots are pre-claimed by
-``claim_dispatch`` (at-most-times, #38758) and must not regain a consumed dispatch here.
+side effects. Recurring jobs only, with one exception: finite one-shots are pre-claimed by
+``claim_dispatch`` (at-most-times, #38758) and get that dispatch back solely for
+gateway-draining, where the refused submission proves no agent ran. It is given back after
+the fact, under the jobs lock, so a process that dies mid-run still cannot re-fire.
 
 While a retry is pending the failure notice is suppressed (Cowork re-runs silently); a
 run that gets past the transient gate — success or not — resets the ladder. Disable with
@@ -38,6 +42,11 @@ RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 900, 1800)
 
 MODEL_UNREACHABLE_CAUSE = "model_unreachable"
 STORAGE_BUSY_CAUSE = "storage_busy"
+GATEWAY_DRAINING_CAUSE = "gateway_draining"
+
+# A parked one-shot re-run still fires this late: the restart that refused it can outlast
+# the one-shot grace window, and retiring it there would lose the job after all.
+ONESHOT_RETRY_MAX_LATE_SECONDS = 7200
 
 # A locked session store has already outwaited the store's own write patience by
 # the time the turn fails closed, so its ladder is shorter: two re-runs, then the
@@ -47,6 +56,13 @@ STORAGE_BUSY_RETRY_DELAYS_SECONDS: tuple[int, ...] = (60, 300)
 _RETRY_DELAYS_BY_CAUSE: dict[str, tuple[int, ...]] = {
     MODEL_UNREACHABLE_CAUSE: RETRY_DELAYS_SECONDS,
     STORAGE_BUSY_CAUSE: STORAGE_BUSY_RETRY_DELAYS_SECONDS,
+    GATEWAY_DRAINING_CAUSE: RETRY_DELAYS_SECONDS,
+}
+
+_CAUSE_LOG_TEXT = {
+    MODEL_UNREACHABLE_CAUSE: "model unreachable",
+    STORAGE_BUSY_CAUSE: "session storage busy",
+    GATEWAY_DRAINING_CAUSE: "gateway draining",
 }
 
 # Persisted on the job while a retry cycle is active: {"attempt": <1-based count of
@@ -112,8 +128,7 @@ def flag_transient_retry_failure(
     * a manual run-now (``extra_fire``) or a run scoped by a one-fire ``manual_run_prompt``:
       completion consumes that prompt and keeps the pending slot, so a re-run would move
       the slot and run the base prompt instead."""
-    if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
-            or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
+    if not _repeatable(job):
         return None
     if is_model_unreachable_failure(exc, agent):
         job["_model_unreachable"] = True
@@ -122,6 +137,33 @@ def flag_transient_retry_failure(
         job["_session_storage_busy"] = True
         return STORAGE_BUSY_CAUSE
     return None
+
+
+def _repeatable(job: dict[str, Any]) -> bool:
+    """False for the runs a re-run cannot repeat (see ``flag_transient_retry_failure``)."""
+    return not (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
+                or job.get("manual_run_prompt") or extra_fire.is_extra(job))
+
+
+def flag_gateway_draining(job: dict[str, Any], exc: BaseException) -> None:
+    """Flag a fire the draining gateway refused at the dial. The caller guarantees nothing was
+    submitted. A manual run carries no ``_scheduled_instant`` and is left alone."""
+    from hermes_cli.gateway_client import GatewayUnavailableError
+
+    if (isinstance(exc, GatewayUnavailableError) and exc.state == "draining"
+            and job.get("_scheduled_instant") and _repeatable(job)):
+        job["_gateway_draining"] = True
+
+
+def is_late_oneshot_retry(job: dict[str, Any], next_run: str, late_seconds: float) -> bool:
+    """True for a parked one-shot re-run that came due while its gateway was still away."""
+    state = job.get(STATE_KEY) or {}
+    return (state.get("cause") == GATEWAY_DRAINING_CAUSE and state.get("at") == next_run
+            and late_seconds <= ONESHOT_RETRY_MAX_LATE_SECONDS)
+
+
+def _is_oneshot(job: dict[str, Any]) -> bool:
+    return (job.get("schedule") or {}).get("kind") == "once"
 
 
 def _normalize_cause(cause: Any) -> str:
@@ -140,9 +182,11 @@ def _retry_delays(cause: Any) -> tuple[int, ...]:
     return _RETRY_DELAYS_BY_CAUSE[_normalize_cause(cause)]
 
 
-def _ladder_applies(job: dict[str, Any]) -> bool:
-    """The ladder's applicability gate: recurring, not paused, and enabled in config."""
-    return is_recurring(job) and job.get("state") != "paused" and retry_enabled()
+def _ladder_applies(job: dict[str, Any], cause: str) -> bool:
+    """The ladder's applicability gate: recurring (or a one-shot the gateway refused), not
+    paused, and enabled in config."""
+    eligible = is_recurring(job) or (cause == GATEWAY_DRAINING_CAUSE and _is_oneshot(job))
+    return eligible and job.get("state") != "paused" and retry_enabled()
 
 
 def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
@@ -151,9 +195,10 @@ def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
     parks nothing: not recurring, paused, disabled, ladder exhausted, or the schedule's
     own *natural_next* fires at or before the rung. The single source of that decision
     for ``plan_retry`` and ``will_retry``."""
-    delays = _retry_delays(_retry_cause(job) if cause is None else cause)
+    cause = _retry_cause(job) if cause is None else _normalize_cause(cause)
+    delays = _retry_delays(cause)
     attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
-    if attempt >= len(delays) or not _ladder_applies(job):
+    if attempt >= len(delays) or not _ladder_applies(job, cause):
         return None
     # late: jobs imports this module's helpers
     from cron.jobs import _instant_at_or_before, _seconds_after
@@ -167,6 +212,8 @@ def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
 def will_retry(job: dict[str, Any]) -> bool:
     """True iff ``plan_retry`` will park a re-run for this flagged failure, so the scheduler
     may hold the interim notice. Called before ``mark_job_run``."""
+    if job.get("_gateway_draining") and _is_oneshot(job):
+        return _ladder_instant(job, None, _hermes_now(), GATEWAY_DRAINING_CAUSE) is not None
     repeat = job.get("repeat") or {}
     times = repeat.get("times")
     counted = 0 if is_retry_run(job) else 1  # a ladder re-run does not count (``ladder_rung``)
@@ -222,14 +269,12 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
     retry_dt = _ladder_instant(job, _parse_aware(job.get("next_run_at")), _hermes_now(), cause)
     attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
     if retry_dt is None:
-        if attempt >= len(delays) and _ladder_applies(job):
+        if attempt >= len(delays) and _ladder_applies(job, cause):
             # Ladder exhausted: fall back to the natural schedule and reset so the NEXT
             # occurrence gets a fresh ladder if the transient condition persists.
             logger.warning(
-                "Job '%s': %s after %d automatic re-runs — waiting for the "
-                "scheduled occurrence at %s",
-                job.get("name", job.get("id", "?")),
-                "session storage still busy" if cause == STORAGE_BUSY_CAUSE else "model unreachable",
+                "Job '%s': %s after %d automatic re-runs — next scheduled occurrence: %s",
+                job.get("name", job.get("id", "?")), _CAUSE_LOG_TEXT[cause],
                 attempt, job.get("next_run_at"))
         clear_state(job)
         return False
@@ -240,9 +285,21 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
         "expr": job["schedule"].get("expr"), "cause": cause,
     }
     job["next_run_at"] = retry_at
+    if _is_oneshot(job):
+        # Only gateway-draining reaches here: give back the dispatch ``claim_dispatch``
+        # consumed and undo the terminal completion.
+        repeat = job.get("repeat")
+        if repeat and repeat.get("completed", 0) > 0:
+            repeat["completed"] -= 1
+        job["enabled"] = True
     if job.get("state") != "paused":
         job["state"] = "scheduled"
-    if cause == STORAGE_BUSY_CAUSE:
+    if cause == GATEWAY_DRAINING_CAUSE:
+        logger.info(
+            "Job '%s': gateway draining before anything was submitted — automatic re-run "
+            "%d/%d in %ds (at %s)",
+            job.get("name", job.get("id", "?")), attempt + 1, len(delays), delay, retry_at)
+    elif cause == STORAGE_BUSY_CAUSE:
         logger.info(
             "Job '%s': session storage busy before any tool ran — automatic re-run %d/%d "
             "in %ds (at %s)",
