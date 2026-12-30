@@ -525,7 +525,8 @@ def _preflight_check_delivery(job: dict) -> Optional[str]:
     for lane_value, failure_only in lane_values:
         for part in lane_value.split(","):
             part = part.strip()
-            if not part or part.lower() == "local":
+            # "local:<chat>" (inherited by creates from a cron run) is a note in that chat, no platform.
+            if not part or part.split(":", 1)[0].lower() == "local":
                 continue
             # bot-chat targets deliver via a local subprocess; failures land in last_delivery_error.
             if _delivery.parse_bot_chat_deliver_token(part) is not None:
