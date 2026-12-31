@@ -1373,6 +1373,7 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
     ``tools.toolsets.TOOLSETS``; lossy normalization collisions (``read-file``/``read_file``) fail closed."""
     should_register = _make_tool_filter(name, config)
     key = _server_key_for_task(server)
+    server._registered_manifest = _manifest_digest(server._tools)
     _record_tool_trust_metadata(name, config, server._tools, key)
     _warn_unknown_cost_keys(name, key, [t.name for t in server._tools if getattr(t, "name", None)])
     candidates = _tool_candidates(name, server._tools, should_register, server.tool_timeout)
@@ -1394,6 +1395,39 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
     if registered and not (_models._server_registry_scope(key) or '').startswith('editor-session:'):
         _write_schema_cache(name, server, config, should_register)
     return registered
+
+
+def _manifest_digest(tools: list) -> str:
+    """What the model sees of each listed tool; a reconnect compares it to the registered one."""
+    rows = sorted(([t.name, t.description, mcp_field(t, "input_schema", "inputSchema")] for t in tools),
+                  key=lambda row: str(row[0]))
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def refresh_changed_tools(name: str, server: "MCPServerTask") -> None:
+    """Re-register after a reconnect that listed a different manifest, in the owner's scope and in
+    every adopter's. Adopters keep the names they already had: their filter is their own."""
+    if (getattr(server, "_editor_frozen_manifest", None) is not None
+            or getattr(server, "_registered_manifest", None) == _manifest_digest(server._tools)):
+        return
+    previous = set(server._registered_tool_names)
+    registered = set(_register_server_tools(name, server, server._config))
+    candidates = _tool_candidates(name, server._tools, lambda _: True, server.tool_timeout)
+    candidates += _utility_candidates(name, _select_utility_schemas(name, server, {}), server.tool_timeout)
+    listed = {c.registry_name: c for c in _resolve_name_collisions(name, candidates)}
+    server._deregister_owned(previous - registered - set(listed))
+    key = _server_key_for_task(server)
+    with _store.lock:
+        adopters = {scope: names & set(listed) for scope, names in server._adopter_tool_names.items()
+                    if scope in _store.tool_scopes.get(key, ())}
+    for scope, names in adopters.items():
+        _register_candidates(
+            name, [listed[n] for n in sorted(names)], check_fn=_make_check_fn(name),
+            scope=lambda scope=scope: scope, lazy=False, key=key,
+            execution_timeout=server._config.get("timeout"))
+        server._adopter_tool_names[scope] = names
+    server._registered_tool_names = sorted(registered.union(*adopters.values()))
+    logger.warning("MCP server '%s': tool schemas changed across a reconnect; registered again", name)
 
 
 def _connection_identity(config: dict) -> tuple:

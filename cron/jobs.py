@@ -2500,6 +2500,7 @@ def mark_job_run(
     execution_id: Optional[str] = None,
     model_unreachable: bool = False,
     storage_busy: bool = False,
+    gateway_draining: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
@@ -2519,7 +2520,9 @@ def mark_job_run(
     get a bounded automatic re-run — ``next_run_at`` is pulled earlier per the cause's ladder in
     cron/unreachable_retry.py — instead of waiting a full period. ``ladder_rung``: this run IS
     one of those re-runs (``is_retry_run``); its occurrence already counted, so
-    ``repeat.completed`` is not bumped again.
+    ``repeat.completed`` is not bumped again. ``gateway_draining``: the gateway refused the
+    fire before anything was submitted; it takes the same ladder, and a one-shot gets its
+    claimed dispatch back.
 
     ``quota_hold_seconds``: the provider said it stays closed for this long (a quota 429 with
     ``retry after <N>s``). Recurring jobs are parked through the window instead of re-firing into
@@ -2540,6 +2543,7 @@ def mark_job_run(
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
+        paused = job.get("state") == "paused"  # read before a one-shot's terminal completion
         _record_run_outcome(job, success, error, delivery_error, status, now, silent=silent)
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
@@ -2552,8 +2556,12 @@ def mark_job_run(
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
-            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
+        cause = ("gateway_draining" if gateway_draining else "storage_busy" if storage_busy
+                 else "model_unreachable" if model_unreachable else None)
+        refused_oneshot = (gateway_draining and not paused and not extra
+                           and job.get("schedule", {}).get("kind") == "once")
+        if not success and cause and (refused_oneshot or not is_terminal_job(job)):
+            plan_retry(job, cause=cause)
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)

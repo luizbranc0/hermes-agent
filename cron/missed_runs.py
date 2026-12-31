@@ -138,6 +138,9 @@ def retire_expired_oneshot(d: Any) -> bool:
         _current_cron_store().cron_dir, d.next_run_dt.timestamp(), ONESHOT_GRACE_SECONDS)
     if d.scan.now.timestamp() - grace_start <= ONESHOT_GRACE_SECONDS:
         return False
+    from cron.unreachable_retry import is_late_oneshot_retry
+    if not claimed and is_late_oneshot_retry(d.job, d.next_run, d.scan.now.timestamp() - grace_start):
+        return False
     if job_catches_up(d.job):
         logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
                     d.label, d.next_run)

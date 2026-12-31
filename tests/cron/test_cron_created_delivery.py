@@ -158,3 +158,28 @@ class TestNonCronContextUnchanged:
         # 'origin' stays literal and resolves at fire time.
         result = _create(deliver="origin")
         assert result["deliver"] == "origin"
+
+
+class TestLocalChatDestinationPreflight:
+    def test_child_of_local_chat_run_keeps_the_chat_and_passes_preflight(self, temp_cron_home):
+        from cron.jobs import get_job
+        from cron.scheduler_delivery import _resolve_delivery_targets
+        from cron.scheduler_preflight import _preflight_check_delivery
+
+        tokens, extra = _enter_cron_context("local", "local-abc")
+        try:
+            result = _create(deliver="local")
+        finally:
+            _exit_cron_context(tokens, extra)
+        job = dict(get_job(result["job_id"]), failure_deliver="local:local-abc")
+
+        assert _preflight_check_delivery(job) is None
+        # Still delivered into the chat, not downgraded to a silent 'local'.
+        targets = _resolve_delivery_targets(job, for_failure=True)
+        assert [(t["platform"], t["chat_id"]) for t in targets] == [("local", "local-abc")]
+
+    @pytest.mark.parametrize("deliver", ["local:local-abc", "local,local:local-abc"])
+    def test_local_chat_target_is_not_an_unknown_platform(self, deliver):
+        from cron.scheduler_preflight import _preflight_check_delivery
+
+        assert _preflight_check_delivery({"id": "j", "deliver": deliver}) is None

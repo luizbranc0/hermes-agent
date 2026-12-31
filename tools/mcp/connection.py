@@ -132,6 +132,7 @@ class MCPServerTask:
         self._tools: list = []
         self._registered_tool_names: list[str] = []
         self._parked_tool_names: set[str] = set()
+        self._registered_manifest: Optional[str] = None
         self._adopter_tool_names: dict[str, set[str]] = {}
         self._in_connect_attempt: bool = False
         self._connect_failure_seq: int = 0
@@ -1351,6 +1352,7 @@ class MCPServerTask:
             owned = [key for key, live in _store.servers.items() if live is self]
         if self._registered_tool_names:
             self._parked_tool_names.clear()
+            _registration.refresh_changed_tools(self.name, self)
             for key in owned:
                 _registration._record_tool_trust_metadata(self.name, self._config, self._tools, key)
             return
